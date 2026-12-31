@@ -215,6 +215,25 @@ The batF substitution and this one are the same class of decision — an absent
 metric becomes a durable zero — and `_merge_all_day_payload` records them
 together. Neither is fixed here; both are recorded.
 
+## A vendor day total can fall, a published one cannot
+
+The vendor's `tableValue` day totals are not monotonic: one 0.1 kWh step down
+and back up between polls is routine (issue #11 shows Grid Input Today going
+0.2 → 0.1 → 0.2 several times in a day). Every day-total sensor is
+`total_increasing`, and Home Assistant's statistics take a drop of more than
+10% as a meter reset and count the next cycle from zero, so each flicker added
+the whole day total again — 3.7 kWh of grid import in the Energy dashboard on a
+day that read 0.4 kWh at most.
+
+`coordinators/daily_coordinator.py::hold_day_peaks` keeps each day total at the
+highest value already published for that date, and the coordinator empties that
+memory when the date changes. Two limits are deliberate. A metric missing from
+a poll stays missing (unavailable) rather than being filled with the held peak.
+The memory is in-process, so the first poll after a Home Assistant restart is
+taken as it comes; a dip landing on exactly that poll is still one reset. The
+midnight finaliser and the backfill read the vendor's own figures, not the held
+ones, so the year cache is unaffected.
+
 **The version number has exactly one home.** `diagnostics.py` restated it by
 hand, comment and all — `"version": "5.1.0",  # Keep in sync with manifest.json`
 — and by the 5.2.0 release it was two versions stale, so a diagnostics dump

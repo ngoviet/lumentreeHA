@@ -17,6 +17,13 @@ from ..const import (
     ATTR_SOURCE_DATE,
     DEFAULT_DAILY_INTERVAL,
     DEFAULT_TARIFF_VND_PER_KWH,
+    KEY_DAILY_CHARGE_KWH,
+    KEY_DAILY_DISCHARGE_KWH,
+    KEY_DAILY_ESSENTIAL_KWH,
+    KEY_DAILY_GRID_IN_KWH,
+    KEY_DAILY_LOAD_KWH,
+    KEY_DAILY_PV_KWH,
+    KEY_DAILY_TOTAL_LOAD_KWH,
     get_timezone,
 )
 from ..core.api_client import LumentreeHttpApiClient
@@ -26,9 +33,48 @@ from ..services.aggregator import StatsAggregator
 
 _LOGGER = logging.getLogger(__name__)
 
+# The day totals published as `total_increasing` sensors (entities/sensor.py).
+DAY_TOTAL_KEYS: tuple[str, ...] = (
+    KEY_DAILY_PV_KWH,
+    KEY_DAILY_GRID_IN_KWH,
+    KEY_DAILY_LOAD_KWH,
+    KEY_DAILY_ESSENTIAL_KWH,
+    KEY_DAILY_TOTAL_LOAD_KWH,
+    KEY_DAILY_CHARGE_KWH,
+    KEY_DAILY_DISCHARGE_KWH,
+)
+
+
+def hold_day_peaks(data: dict[str, Any], peaks: dict[str, float]) -> None:
+    """Keep every day total at the highest value already published today.
+
+    The vendor's day totals are not monotonic: a reading one 0.1 kWh step
+    below the previous poll, followed by the old value again, is routine
+    (issue #11 shows Grid Input Today going 0.2 -> 0.1 -> 0.2 several times a
+    day).  The sensors are `total_increasing`, and Home Assistant's statistics
+    take any drop of more than 10% as a meter reset and count the next reading
+    in full, so each flicker added the whole day total again -- 3.7 kWh in the
+    Energy dashboard for a day that read 0.4 kWh at most.
+
+    `data` is changed in place; `peaks` is the caller's per-day memory and is
+    updated with every new high.  A key that is absent or not a number is left
+    alone, so an unreadable metric still shows as unavailable instead of
+    freezing at its peak.  The caller empties `peaks` when the date changes;
+    that is when a real drop to zero happens.
+    """
+    for key in DAY_TOTAL_KEYS:
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        peak = peaks.get(key)
+        if peak is not None and value < peak:
+            data[key] = peak
+        else:
+            peaks[key] = float(value)
+
 
 class DailyStatsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    __slots__ = ("api", "aggregator", "device_sn", "_last_date")
+    __slots__ = ("api", "aggregator", "device_sn", "_last_date", "_day_peaks")
 
     def __init__(
         self,
@@ -42,6 +88,8 @@ class DailyStatsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.aggregator = aggregator
         self.device_sn = device_sn
         self._last_date: str | None = None
+        # Highest value of each day total seen for `_last_date`; see hold_day_peaks.
+        self._day_peaks: dict[str, float] = {}
 
         super().__init__(
             hass,
@@ -64,6 +112,11 @@ class DailyStatsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Fetch today's data with extended timeout (retry logic is in API client)
             async with asyncio.timeout(90):  # Extended timeout for retries
                 new_data = await self.api.get_daily_stats(self.device_sn, today_str)
+
+            # Day totals never fall within a day; a new day starts from scratch.
+            if self._last_date != today_str:
+                self._day_peaks.clear()
+            hold_day_peaks(new_data, self._day_peaks)
 
             # Calculate savings: Energy saved = Total Load - Grid Import
             # This represents energy not purchased from grid (from PV + battery discharge)
