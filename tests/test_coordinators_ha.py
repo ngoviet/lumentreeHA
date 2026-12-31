@@ -148,6 +148,34 @@ async def test_yearly_total_ignores_stale_monthly_arrays(hass: HomeAssistant, ca
     assert repaired["monthly"]["pv"] != [500.0] * 12, "stale monthly arrays were kept"
 
 
+async def test_daily_totals_do_not_fall_within_a_day(hass: HomeAssistant, cache_io):
+    """Issue #11: a vendor dip must not reach the total_increasing sensors."""
+    from custom_components.lumentree.coordinators.daily_coordinator import (
+        DailyStatsCoordinator,
+    )
+
+    readings = iter([0.2, 0.1, 0.3])
+
+    class _Api:
+        async def get_daily_stats(self, device_sn: str, query_date: str) -> dict[str, float]:
+            grid = next(readings)
+            return {"grid_in_today": grid, "total_load_today": 1.0}
+
+    coord = DailyStatsCoordinator(hass, _Api(), _aggregator(), "SN1")
+
+    assert (await coord._async_update_data())["grid_in_today"] == 0.2
+    held = await coord._async_update_data()
+    assert held["grid_in_today"] == 0.2, "the 0.1 dip was published"
+    assert held["saved_kwh"] == 0.8  # savings follow the held total
+    assert (await coord._async_update_data())["grid_in_today"] == 0.3
+
+    # A new day starts from zero again.  The midnight finaliser asks the API
+    # for yesterday first; that answer goes to the (temporary) cache.
+    readings = iter([0.3, 0.0])
+    coord._last_date = "1999-01-01"
+    assert (await coord._async_update_data())["grid_in_today"] == 0.0
+
+
 @pytest.fixture
 def integration_module():
     """The shipping __init__.py, executed into the conftest package stub."""
